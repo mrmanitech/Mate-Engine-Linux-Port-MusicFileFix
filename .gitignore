@@ -166,3 +166,10 @@ Assets/MATE\ ENGINE\ -\ Packages/StandaloneFileBrowser/Plugins/Linux/x86_64.meta
 Assets/MATE\ ENGINE\ -\ Packages/StandaloneFileBrowser/Plugins/Linux/x86_64.meta
 
 _build
+# Lightweight Linux C# build
+!LinuxCSharpBuild/Assembly-CSharp.csproj
+!LinuxCSharpBuild/PrepareRefs/PrepareRefs.csproj
+LinuxCSharpBuild/bin/
+LinuxCSharpBuild/obj/
+LinuxCSharpBuild/PrepareRefs/bin/
+LinuxCSharpBuild/PrepareRefs/obj/

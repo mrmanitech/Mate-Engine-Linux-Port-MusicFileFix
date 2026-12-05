@@ -105,14 +105,31 @@ namespace CustomDancePlayer
             ApplyFilter(lastQuery);
         }
 
+        public void ForceReindex()
+        {
+            if (!handler) handler = FindFirstObjectByType<AvatarDanceHandler>();
+            if (!contentRoot && handler) contentRoot = handler.contentObject;
+            wired.Clear();
+            ReindexAndWire();
+            ApplyFilter(lastQuery);
+        }
+
+        int GetActiveChildCount()
+        {
+            if (!contentRoot) return 0;
+            if (handler != null) return Math.Min(contentRoot.childCount, handler.ActiveEntryCount);
+            return contentRoot.childCount;
+        }
+
         void ReindexAndWire()
         {
             titleRaw.Clear();
             titleNorm.Clear();
             if (!contentRoot) return;
             lastChildCount = contentRoot.childCount;
+            int activeCount = GetActiveChildCount();
 
-            for (int i = 0; i < contentRoot.childCount; i++)
+            for (int i = 0; i < activeCount; i++)
             {
                 var t = contentRoot.GetChild(i);
                 string raw = ExtractTitle(t);
@@ -125,9 +142,11 @@ namespace CustomDancePlayer
                     var fav = FindToggleByExactName(t, "Favorite");
                     if (fav)
                     {
+                        fav.onValueChanged.RemoveAllListeners();
                         bool isFav = favorites.Contains(raw);
                         if (fav.isOn != isFav) fav.isOn = isFav;
-                        fav.onValueChanged.AddListener(v => OnItemFavoriteChanged(t, raw, v));
+                        string capturedRaw = raw;
+                        fav.onValueChanged.AddListener(v => OnItemFavoriteChanged(t, capturedRaw, v));
                     }
                     wired.Add(t);
                 }
@@ -149,10 +168,16 @@ namespace CustomDancePlayer
 
             bool showFavOnly = showFavoriteToggle && showFavoriteToggle.isOn;
             bool showAll = string.IsNullOrEmpty(lastQuery);
+            int activeCount = GetActiveChildCount();
 
             for (int i = 0; i < contentRoot.childCount; i++)
             {
                 var t = contentRoot.GetChild(i);
+                if (i >= activeCount)
+                {
+                    t.gameObject.SetActive(false);
+                    continue;
+                }
                 if (!titleRaw.TryGetValue(t, out var raw)) raw = ExtractTitle(t);
                 if (!titleNorm.TryGetValue(t, out var norm)) norm = Normalize(raw);
 
@@ -163,10 +188,10 @@ namespace CustomDancePlayer
 
             if (!handler) return;
 
-            if (showFavOnly)
+            if (showFavOnly || !showAll)
             {
                 var indices = new List<int>();
-                for (int i = 0; i < contentRoot.childCount; i++)
+                for (int i = 0; i < activeCount; i++)
                 {
                     var t = contentRoot.GetChild(i);
                     if (!t.gameObject.activeSelf) continue;

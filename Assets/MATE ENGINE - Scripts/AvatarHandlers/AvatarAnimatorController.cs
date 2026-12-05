@@ -72,6 +72,19 @@ public class AvatarAnimatorController : MonoBehaviour
 
     void CheckForSound()
     {
+        if (CustomDancePlayer.AvatarDanceHandler.IsPlayingLocalMusic)
+        {
+            if (enableDancing && !isDragging && !TutorialMenu.IsActive)
+            {
+                if (!isDancing) StartDancing();
+            }
+            else if (isDancing)
+            {
+                SetDancing(false);
+            }
+            return;
+        }
+
         if (MenuActions.IsMovementBlocked() || !enableDancing)
         {
             if (isDancing) SetDancing(false);
@@ -81,10 +94,33 @@ public class AvatarAnimatorController : MonoBehaviour
         {
             StartCoroutine(IsValidAppPlayingCoroutine(valid =>
                 {
+                    if (CustomDancePlayer.AvatarDanceHandler.IsPlayingLocalMusic) return;
                     if (valid && !isDancing) StartDancing();
                     else if (!valid && isDancing) SetDancing(false);
                 }
             ));
+        }
+    }
+
+    public void ForceRefreshLocalMusicDance()
+    {
+        if (!isActiveAndEnabled || animator == null) return;
+
+        if (CustomDancePlayer.AvatarDanceHandler.IsPlayingLocalMusic)
+        {
+            if (enableDancing && !isDragging && !TutorialMenu.IsActive)
+            {
+                if (!isDancing) StartDancing();
+            }
+            else if (isDancing)
+            {
+                SetDancing(false);
+            }
+        }
+        else
+        {
+            if (isDancing) SetDancing(false);
+            CheckForSound();
         }
     }
 
@@ -162,7 +198,16 @@ public class AvatarAnimatorController : MonoBehaviour
         if (BlockDraggingOverride || MenuActions.IsMovementBlocked() || TutorialMenu.IsActive)
         {
             if (isDragging) SetDragging(false);
-            if (isDancing) SetDancing(false);
+            bool keepLocalMusicDance = CustomDancePlayer.AvatarDanceHandler.IsPlayingLocalMusic && enableDancing && !TutorialMenu.IsActive;
+            if (keepLocalMusicDance)
+            {
+                if (!isDancing) StartDancing();
+                UpdateDanceSwitching();
+            }
+            else if (isDancing)
+            {
+                SetDancing(false);
+            }
             return;
         }
         if (Input.GetMouseButtonDown(0))
@@ -195,22 +240,7 @@ public class AvatarAnimatorController : MonoBehaviour
         }
         UpdateIdleStatus();
 
-        if (isDancing && enableDanceSwitch)
-        {
-            danceTimer += Time.deltaTime;
-            if (danceTimer > DANCE_SWITCH_TIME)
-            {
-                danceTimer = 0f;
-                int nextDance = (danceState + 1) % DANCE_CLIP_COUNT;
-                if (nextDance == 0) animator.SetFloat(danceIndexParam, 0);
-                else
-                {
-                    if (danceTransitionCoroutine != null) StopCoroutine(danceTransitionCoroutine);
-                    danceTransitionCoroutine = StartCoroutine(SmoothDanceTransition(nextDance));
-                }
-                danceState = nextDance;
-            }
-        }
+        UpdateDanceSwitching();
 
         if (isMutter && !borderHidden && SaveLoadHandler.Instance.data.windowType != WindowType.ShowBorder)
         {
@@ -285,6 +315,26 @@ public class AvatarAnimatorController : MonoBehaviour
             yield return null;
         }
         animator.SetFloat(danceIndexParam, newDance);
+    }
+
+    void UpdateDanceSwitching()
+    {
+        if (isDancing && enableDanceSwitch)
+        {
+            danceTimer += Time.deltaTime;
+            if (danceTimer > DANCE_SWITCH_TIME)
+            {
+                danceTimer = 0f;
+                int nextDance = (danceState + 1) % DANCE_CLIP_COUNT;
+                if (nextDance == 0) animator.SetFloat(danceIndexParam, 0);
+                else
+                {
+                    if (danceTransitionCoroutine != null) StopCoroutine(danceTransitionCoroutine);
+                    danceTransitionCoroutine = StartCoroutine(SmoothDanceTransition(nextDance));
+                }
+                danceState = nextDance;
+            }
+        }
     }
 
     public bool IsInIdleState() => isIdle;

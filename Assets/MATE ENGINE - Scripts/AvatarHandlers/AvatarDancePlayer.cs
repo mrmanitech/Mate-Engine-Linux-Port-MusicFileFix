@@ -1,11 +1,13 @@
 ﻿using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Threading;
+using SFB;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -107,6 +109,7 @@ namespace CustomDancePlayer
             public AudioClip audio;
             public AssetBundle bundle;
             public bool fromME;
+            public bool isMusicFile;
             public string extractedDir;
             public string author;
             public string stableId;
@@ -152,6 +155,22 @@ namespace CustomDancePlayer
         float storedAudioVolume = -1f;
         bool followerMuted;
 
+        // Local music folder player state
+        public static bool IsPlayingLocalMusic { get; private set; }
+        public int ActiveEntryCount => entries.Count;
+
+        bool isPausedLocalMusic;
+        float localMusicPlayStartUnscaled;
+        int localMusicCount;
+        List<string> savedMusicFolders = new();
+        readonly ConcurrentQueue<Action> mainThreadActions = new();
+        volatile bool folderPickerOpen;
+        bool musicFolderUiBuilt;
+        Button selectFolderButton;
+        Button rescanFoldersButton;
+        Button clearFoldersButton;
+        Text selectFolderButtonLabel;
+
         void Awake()
         {
             if (!useFallbackFont)
@@ -181,6 +200,8 @@ namespace CustomDancePlayer
             FindAvatarSmart();
             LoadAllSources();
             BuildListUI();
+            EnsureMusicFolderUI();
+            UpdateMusicFolderButtons();
             if (entries.Count > 0 && currentIndex < 0) currentIndex = 0;
             UpdatePlayingNowLabel(null);
             UpdateAuthorLabel(null);
@@ -222,16 +243,26 @@ namespace CustomDancePlayer
             ReleaseLeader();
             UnfreezeAnimator();
             guardActive = false;
+            isPausedLocalMusic = false;
+            SetLocalMusicPlayingState(false);
             ReenableAll();
         }
 
         void Update()
         {
+            while (mainThreadActions.TryDequeue(out var action))
+            {
+                try { action?.Invoke(); } catch (Exception ex) { Debug.LogError($"[AvatarDanceHandler] Main-thread action failed: {ex}"); }
+            }
+
             RefreshAnimatorIfChanged();
 
-            bool dancingOn = animator != null && HasBool(customDancingParam) && animator.GetBool(customDancingParam);
-            if (isPlaying && !dancingOn && !holdDuringTransition) StopAndUnload();
-
+            bool isLocalMusic = loadedEntry != null && loadedEntry.isMusicFile;
+            if (!isLocalMusic)
+            {
+                bool dancingOn = animator != null && HasBool(customDancingParam) && animator.GetBool(customDancingParam);
+                if (isPlaying && !dancingOn && !holdDuringTransition) StopAndUnload();
+            }
 
             float total = currentTotalSeconds;
             float elapsed = 0f;
@@ -252,7 +283,16 @@ namespace CustomDancePlayer
 
             UpdateTimeLabels(elapsed, total);
 
-            if (!(enableSync && isLeader))
+            if (isLocalMusic)
+            {
+                if (isPlaying && !isPausedLocalMusic && !holdDuringTransition && total > 0f && audioSource != null && audioSource.clip != null && !audioSource.loop)
+                {
+                    bool endedByTime = audioSource.time >= audioSource.clip.length - 0.05f;
+                    bool endedByStop = !audioSource.isPlaying && (Time.unscaledTime - localMusicPlayStartUnscaled) > 0.5f;
+                    if (endedByTime || endedByStop) TryAutoNext();
+                }
+            }
+            else if (!(enableSync && isLeader))
             {
                 if (isPlaying && total > 0f)
                 {
@@ -280,12 +320,37 @@ namespace CustomDancePlayer
 
         void OnPlayClicked()
         {
+            if (isPlaying && loadedEntry != null && loadedEntry.isMusicFile && !holdDuringTransition && audioSource != null && audioSource.clip != null)
+            {
+                if (isPausedLocalMusic)
+                {
+                    isPausedLocalMusic = false;
+                    localMusicPlayStartUnscaled = Time.unscaledTime;
+                    ResumeAudio();
+                    SetLocalMusicPlayingState(true);
+                }
+                else
+                {
+                    isPausedLocalMusic = true;
+                    PauseAudio();
+                    SetLocalMusicPlayingState(false);
+                }
+                return;
+            }
+
+            int idx = ResolvePlayableIndex();
+            var e = idx >= 0 && idx < entries.Count ? entries[idx] : null;
+            if (e != null && e.isMusicFile)
+            {
+                currentIndex = idx;
+                PlayIndex(idx);
+                return;
+            }
+
             SetWaiting(true);
             SetDancing(false);
             if (enableSync && isLeader)
             {
-                int idx = ResolvePlayableIndex();
-                var e = idx >= 0 && idx < entries.Count ? entries[idx] : null;
                 double at = UtcNow() + leadSeconds;
                 guardActive = true;
                 guardUntilUtc = at;
@@ -299,11 +364,18 @@ namespace CustomDancePlayer
 
         void OnListItemClicked(int idx)
         {
+            var e = idx >= 0 && idx < entries.Count ? entries[idx] : null;
+            if (e != null && e.isMusicFile)
+            {
+                currentIndex = idx;
+                PlayIndex(idx);
+                return;
+            }
+
             SetWaiting(true);
             SetDancing(false);
             if (enableSync && isLeader)
             {
-                var e = idx >= 0 && idx < entries.Count ? entries[idx] : null;
                 double at = UtcNow() + leadSeconds;
                 guardActive = true;
                 guardUntilUtc = at;
@@ -318,12 +390,18 @@ namespace CustomDancePlayer
 
         void OnNextClicked()
         {
+            int target = NextIndexForManual(true);
+            var e = target >= 0 && target < entries.Count ? entries[target] : null;
+            if (e != null && e.isMusicFile)
+            {
+                PlayIndex(target);
+                return;
+            }
+
             SetWaiting(true);
             SetDancing(false);
-            int target = NextIndexForManual(true);
             if (enableSync && isLeader)
             {
-                var e = target >= 0 && target < entries.Count ? entries[target] : null;
                 double at = UtcNow() + leadSeconds;
                 guardActive = true;
                 guardUntilUtc = at;
@@ -336,12 +414,18 @@ namespace CustomDancePlayer
         }
         void OnPrevClicked()
         {
+            int target = NextIndexForManual(false);
+            var e = target >= 0 && target < entries.Count ? entries[target] : null;
+            if (e != null && e.isMusicFile)
+            {
+                PlayIndex(target);
+                return;
+            }
+
             SetWaiting(true);
             SetDancing(false);
-            int target = NextIndexForManual(false);
             if (enableSync && isLeader)
             {
-                var e = target >= 0 && target < entries.Count ? entries[target] : null;
                 double at = UtcNow() + leadSeconds;
                 guardActive = true;
                 guardUntilUtc = at;
@@ -355,6 +439,12 @@ namespace CustomDancePlayer
 
         void OnStopClicked()
         {
+            if (loadedEntry != null && loadedEntry.isMusicFile)
+            {
+                StopPlay();
+                return;
+            }
+
             SetDancing(false);
             SetWaiting(false);
             if (enableSync && isLeader)
@@ -432,12 +522,22 @@ namespace CustomDancePlayer
 
         void LoadAllSources()
         {
+            if (audioSource != null)
+            {
+                try { audioSource.Stop(); } catch { }
+                audioSource.clip = null;
+            }
+            isPlaying = false;
+            isPausedLocalMusic = false;
+            SetLocalMusicPlayingState(false);
+
             UnloadEntry(loadedEntry);
             loadedEntry = null;
 
-            foreach (var e in entries) { try { e.bundle?.Unload(true); } catch { } e.bundle = null; e.clip = null; e.audio = null; }
+            foreach (var e in entries) { UnloadEntry(e); }
             entries.Clear();
             byId.Clear();
+            localMusicCount = 0;
 
             var files = new List<string>();
 
@@ -460,7 +560,65 @@ namespace CustomDancePlayer
                     TryAddME(f);
             }
 
+            savedMusicFolders = LocalMusicLibrary.LoadFolders();
+            var musicFiles = LocalMusicLibrary.ScanAudioFiles(savedMusicFolders);
+            for (int i = 0; i < musicFiles.Count; i++)
+                TryAddLocalMusic(musicFiles[i]);
+
             entries.Sort((a, b) => string.Compare(a.id, b.id, StringComparison.OrdinalIgnoreCase));
+            UpdateMusicFolderButtons();
+        }
+
+        void TryAddLocalMusic(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+
+            string baseTitle = Path.GetFileNameWithoutExtension(path);
+            if (string.IsNullOrWhiteSpace(baseTitle)) return;
+
+            string parentName = null;
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) parentName = Path.GetFileName(dir);
+            }
+            catch { }
+
+            string id = baseTitle;
+            if (byId.ContainsKey(id))
+            {
+                string candidate = !string.IsNullOrWhiteSpace(parentName) ? $"{baseTitle} ({parentName})" : baseTitle;
+                if (!byId.ContainsKey(candidate))
+                {
+                    id = candidate;
+                }
+                else
+                {
+                    int n = 2;
+                    while (byId.ContainsKey($"{candidate} ({n})")) n++;
+                    id = $"{candidate} ({n})";
+                }
+            }
+
+            string author = !string.IsNullOrWhiteSpace(parentName) ? parentName : "Local Music";
+
+            var e = new DanceEntry
+            {
+                id = id,
+                path = path,
+                bundlePath = null,
+                clip = null,
+                audio = null,
+                bundle = null,
+                fromME = false,
+                isMusicFile = true,
+                extractedDir = null,
+                author = author,
+                stableId = "music:" + path
+            };
+            entries.Add(e);
+            byId[id] = e;
+            localMusicCount++;
         }
 
         void TryAddUnity3D(string path)
@@ -641,6 +799,9 @@ namespace CustomDancePlayer
 
             for (int i = entries.Count; i < uiPool.Count; i++)
                 uiPool[i].go.SetActive(false);
+
+            var tools = GetComponent<AvatarDancePlayerTools>() ?? FindFirstObjectByType<AvatarDancePlayerTools>();
+            if (tools != null) tools.ForceReindex();
         }
 
         T FindChildByName<T>(Transform root, string name) where T : Component
@@ -718,7 +879,8 @@ namespace CustomDancePlayer
         public bool PlayIndex(int index)
         {
             if (entries.Count == 0 || index < 0 || index >= entries.Count) return false;
-            if (!EnsureAnimatorReady()) return false;
+            var targetEntry = entries[index];
+            if (!targetEntry.isMusicFile && !EnsureAnimatorReady()) return false;
             if (playRoutine != null) StopCoroutine(playRoutine);
             pendingStop = false;
             playRoutine = StartCoroutine(SmoothPlayFlow(index));
@@ -727,6 +889,16 @@ namespace CustomDancePlayer
 
         IEnumerator SmoothPlayFlow(int index)
         {
+            var e = entries[index];
+            if (e.isMusicFile)
+            {
+                yield return PlayLocalMusicFlow(index, e);
+                yield break;
+            }
+
+            SetLocalMusicPlayingState(false);
+            isPausedLocalMusic = false;
+
             holdDuringTransition = true;
             FreezeAnimator();
             PauseAudio();
@@ -740,7 +912,6 @@ namespace CustomDancePlayer
 
             var prev = loadedEntry;
 
-            var e = entries[index];
             if (e.bundle == null)
             {
                 string bp = string.IsNullOrEmpty(e.bundlePath) ? e.path : e.bundlePath;
@@ -791,6 +962,96 @@ namespace CustomDancePlayer
             playRoutine = null;
         }
 
+        IEnumerator PlayLocalMusicFlow(int index, DanceEntry e)
+        {
+            holdDuringTransition = true;
+            isPausedLocalMusic = false;
+            PauseAudio();
+
+            if (animator != null)
+            {
+                SetDancing(false);
+                SetWaiting(false);
+                if (overrideController != null && placeholderClipCached != null)
+                    overrideController[placeholderClipName] = placeholderClipCached;
+                UnfreezeAnimator();
+            }
+
+            UpdatePlayingNowLabel("Loading: " + e.id);
+            UpdateAuthorLabel(e.author);
+
+            AudioClip loadedClip = null;
+            string loadErr = null;
+            yield return LocalMusicLibrary.LoadAudioClipCoroutine(e.path, (clip, err) =>
+            {
+                loadedClip = clip;
+                loadErr = err;
+            });
+
+            if (pendingStop)
+            {
+                if (loadedClip != null) Destroy(loadedClip);
+                holdDuringTransition = false;
+                playRoutine = null;
+                yield break;
+            }
+
+            if (loadedClip == null)
+            {
+                Debug.LogWarning($"[AvatarDanceHandler] Could not play '{e.path}': {loadErr}");
+                UpdatePlayingNowLabel("Failed: " + e.id);
+                isPlaying = false;
+                SetLocalMusicPlayingState(false);
+                holdDuringTransition = false;
+                playRoutine = null;
+                yield break;
+            }
+
+            var prev = loadedEntry;
+            if (audioSource == null) EnsureAudioSource();
+            if (audioSource != null)
+            {
+                try { audioSource.Stop(); } catch { }
+                audioSource.clip = null;
+            }
+
+            if (prev != null && prev != e)
+            {
+                UnloadEntry(prev);
+                StartCoroutine(UnloadUnusedAssetsRoutine());
+            }
+            else if (e.audio != null && e.audio != loadedClip)
+            {
+                try { Destroy(e.audio); } catch { }
+            }
+
+            e.audio = loadedClip;
+            if (audioSource != null)
+            {
+                audioSource.clip = e.audio;
+                audioSource.time = 0f;
+                audioSource.loop = false;
+            }
+
+            currentTotalSeconds = e.audio.length;
+            playStartTime = Time.time;
+            localMusicPlayStartUnscaled = Time.unscaledTime;
+            isPlaying = true;
+            isPausedLocalMusic = false;
+
+            currentIndex = index;
+            loadedEntry = e;
+            UpdatePlayingNowLabel(e.id);
+            UpdateAuthorLabel(e.author);
+            UpdateTimeLabels(0f, currentTotalSeconds);
+
+            ResumeAudio();
+            SetLocalMusicPlayingState(true);
+
+            holdDuringTransition = false;
+            playRoutine = null;
+        }
+
 
 
         void StopAndUnload()
@@ -798,8 +1059,14 @@ namespace CustomDancePlayer
             if (audioSource != null)
             {
                 try { audioSource.Stop(); } catch { }
-                try { if (audioSource.clip != null) audioSource.clip.UnloadAudioData(); } catch { }
+                try { if (audioSource.clip != null && (loadedEntry == null || !loadedEntry.isMusicFile)) audioSource.clip.UnloadAudioData(); } catch { }
                 audioSource.clip = null;
+            }
+
+            if (loadedEntry != null && loadedEntry.isMusicFile)
+            {
+                UnloadEntry(loadedEntry);
+                loadedEntry = null;
             }
 
             if (animator != null)
@@ -812,6 +1079,8 @@ namespace CustomDancePlayer
             }
 
             isPlaying = false;
+            isPausedLocalMusic = false;
+            SetLocalMusicPlayingState(false);
             UpdatePlayingNowLabel(null);
             UpdateAuthorLabel(null);
             UpdateTimeLabels(0f, 0f);
@@ -820,9 +1089,20 @@ namespace CustomDancePlayer
 
         public void StopPlay()
         {
+            if (loadedEntry != null && loadedEntry.isMusicFile)
+            {
+                if (playRoutine != null) { StopCoroutine(playRoutine); playRoutine = null; }
+                pendingStop = true;
+                holdDuringTransition = false;
+                StopAndUnload();
+                return;
+            }
+
             if (!EnsureAnimatorReady())
             {
                 isPlaying = false;
+                isPausedLocalMusic = false;
+                SetLocalMusicPlayingState(false);
                 UpdatePlayingNowLabel(null);
                 UpdateAuthorLabel(null);
                 UpdateTimeLabels(0f, 0f);
@@ -851,7 +1131,7 @@ namespace CustomDancePlayer
             if (audioSource != null)
             {
                 try { audioSource.Stop(); } catch { }
-                try { if (audioSource.clip != null) audioSource.clip.UnloadAudioData(); } catch { }
+                try { if (audioSource.clip != null && (loadedEntry == null || !loadedEntry.isMusicFile)) audioSource.clip.UnloadAudioData(); } catch { }
                 audioSource.clip = null;
             }
             var prev = loadedEntry;
@@ -863,6 +1143,8 @@ namespace CustomDancePlayer
             }
 
             isPlaying = false;
+            isPausedLocalMusic = false;
+            SetLocalMusicPlayingState(false);
             UpdatePlayingNowLabel(null);
             UpdateAuthorLabel(null);
             UpdateTimeLabels(0f, 0f);
@@ -875,6 +1157,14 @@ namespace CustomDancePlayer
         void UnloadEntry(DanceEntry e)
         {
             if (e == null) return;
+            if (e.isMusicFile)
+            {
+                try { if (e.audio != null) Destroy(e.audio); } catch { }
+                e.audio = null;
+                e.clip = null;
+                e.bundle = null;
+                return;
+            }
             try { if (e.bundle != null) e.bundle.Unload(true); } catch { }
             e.bundle = null;
             e.clip = null;
@@ -929,10 +1219,18 @@ namespace CustomDancePlayer
 
         void OnDestroy()
         {
+            SetLocalMusicPlayingState(false);
             UnloadEntry(loadedEntry);
-            foreach (var e in entries) { try { e.bundle?.Unload(true); } catch { } }
+            foreach (var e in entries) { UnloadEntry(e); }
             entries.Clear();
             byId.Clear();
+            LocalMusicLibrary.CleanupAllCache();
+        }
+
+        void OnApplicationQuit()
+        {
+            SetLocalMusicPlayingState(false);
+            LocalMusicLibrary.CleanupAllCache();
         }
 
         IEnumerator UnloadUnusedAssetsRoutine()
@@ -1055,6 +1353,12 @@ namespace CustomDancePlayer
             {
                 if (enableSync && isLeader)
                 {
+                    if (loadedEntry != null && loadedEntry.isMusicFile)
+                    {
+                        autoNextScheduled = false;
+                        yield return wait;
+                        continue;
+                    }
                     if (audioSource != null && audioSource.clip != null && audioSource.time > 0f)
                     {
                         float remain = audioSource.clip.length - audioSource.time;
@@ -1396,6 +1700,246 @@ namespace CustomDancePlayer
                 if (audioSource != null && storedAudioVolume >= 0f) audioSource.volume = storedAudioVolume;
                 followerMuted = false;
             }
+        }
+
+        void SetLocalMusicPlayingState(bool active)
+        {
+            if (IsPlayingLocalMusic == active) return;
+            IsPlayingLocalMusic = active;
+            var controllers = GameObject.FindObjectsByType<AvatarAnimatorController>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+            for (int i = 0; i < controllers.Length; i++)
+            {
+                if (controllers[i] != null) controllers[i].ForceRefreshLocalMusicDance();
+            }
+        }
+
+        void EnsureMusicFolderUI()
+        {
+            if (musicFolderUiBuilt) return;
+
+            var tools = GetComponent<AvatarDancePlayerTools>() ?? FindFirstObjectByType<AvatarDancePlayerTools>();
+            Transform searchTransform = null;
+            if (tools != null)
+            {
+                if (tools.searchInput != null) searchTransform = tools.searchInput.transform;
+                else if (tools.tmpSearchInput != null) searchTransform = tools.tmpSearchInput.transform;
+            }
+            if (searchTransform == null || searchTransform.parent == null) return;
+
+            Transform outerMenu = searchTransform.parent;
+            var searchRt = searchTransform as RectTransform;
+            var searchImg = searchTransform.GetComponent<Image>();
+
+            Font uiFont = null;
+            if (playingNowFallbackText != null && playingNowFallbackText.font != null)
+                uiFont = playingNowFallbackText.font;
+            else if (tools != null && tools.searchInput != null && tools.searchInput.textComponent != null)
+                uiFont = tools.searchInput.textComponent.font;
+            if (uiFont == null)
+                uiFont = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+
+            Sprite bgSprite = searchImg != null ? searchImg.sprite : null;
+            Material bgMaterial = searchImg != null ? searchImg.material : null;
+            Image.Type bgType = searchImg != null ? searchImg.type : Image.Type.Sliced;
+            Color baseColor = searchImg != null ? searchImg.color : new Color(0.22f, 0.22f, 0.25f, 0.92f);
+
+            // Slightly tighten top row and shift the scroll list down to make clean room for the Music Folder toolbar
+            if (searchRt != null)
+                searchRt.anchoredPosition = new Vector2(searchRt.anchoredPosition.x, -52f);
+            if (tools != null && tools.showFavoriteToggle != null)
+            {
+                var favRt = tools.showFavoriteToggle.transform as RectTransform;
+                if (favRt != null) favRt.anchoredPosition = new Vector2(favRt.anchoredPosition.x, -52f);
+            }
+
+            var mmdMenu = outerMenu.Find("MMDMenu") as RectTransform;
+            if (mmdMenu != null)
+            {
+                const float barReserve = 52f;
+                mmdMenu.anchoredPosition = new Vector2(mmdMenu.anchoredPosition.x, mmdMenu.anchoredPosition.y - barReserve * 0.5f);
+                mmdMenu.sizeDelta = new Vector2(mmdMenu.sizeDelta.x, Math.Max(200f, mmdMenu.sizeDelta.y - barReserve));
+            }
+
+            selectFolderButton = CreateToolbarButton(
+                outerMenu, "SelectMusicFolderButton",
+                new Vector2(-90f, -106f), new Vector2(330f, 40f),
+                "+ Select Music Folder",
+                bgSprite, bgMaterial, bgType, baseColor, uiFont,
+                out selectFolderButtonLabel);
+            selectFolderButton.onClick.AddListener(OnSelectMusicFolderClicked);
+
+            rescanFoldersButton = CreateToolbarButton(
+                outerMenu, "RescanMusicButton",
+                new Vector2(129f, -106f), new Vector2(92f, 40f),
+                "Refresh",
+                bgSprite, bgMaterial, bgType, baseColor, uiFont,
+                out _);
+            rescanFoldersButton.onClick.AddListener(OnRescanMusicClicked);
+
+            clearFoldersButton = CreateToolbarButton(
+                outerMenu, "ClearMusicFoldersButton",
+                new Vector2(229f, -106f), new Vector2(92f, 40f),
+                "Clear",
+                bgSprite, bgMaterial, bgType, baseColor, uiFont,
+                out _);
+            clearFoldersButton.onClick.AddListener(OnClearMusicFoldersClicked);
+
+            musicFolderUiBuilt = true;
+            Debug.Log($"[AvatarDanceHandler] Music Folder UI ready ({savedMusicFolders.Count} folders, {localMusicCount} tracks)");
+        }
+
+        static Button CreateToolbarButton(
+            Transform parent, string name,
+            Vector2 anchoredPos, Vector2 size,
+            string labelText,
+            Sprite sprite, Material material, Image.Type imgType, Color bgColor, Font font,
+            out Text textComp)
+        {
+            var go = new GameObject(name, typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(Button));
+            go.layer = parent.gameObject.layer;
+            go.transform.SetParent(parent, false);
+
+            var rt = go.GetComponent<RectTransform>();
+            rt.anchorMin = new Vector2(0.5f, 1f);
+            rt.anchorMax = new Vector2(0.5f, 1f);
+            rt.pivot = new Vector2(0.5f, 0.5f);
+            rt.anchoredPosition = anchoredPos;
+            rt.sizeDelta = size;
+
+            var img = go.GetComponent<Image>();
+            img.sprite = sprite;
+            img.material = material;
+            img.type = imgType;
+            img.color = bgColor;
+            img.raycastTarget = true;
+
+            var btn = go.GetComponent<Button>();
+            btn.targetGraphic = img;
+            var colors = btn.colors;
+            colors.normalColor = Color.white;
+            colors.highlightedColor = new Color(1.25f, 1.25f, 1.3f, 1f);
+            colors.pressedColor = new Color(0.8f, 0.8f, 0.85f, 1f);
+            colors.disabledColor = new Color(0.6f, 0.6f, 0.6f, 0.5f);
+            btn.colors = colors;
+
+            var labelGo = new GameObject("Label", typeof(RectTransform), typeof(CanvasRenderer), typeof(Text));
+            labelGo.layer = parent.gameObject.layer;
+            labelGo.transform.SetParent(go.transform, false);
+
+            var lrt = labelGo.GetComponent<RectTransform>();
+            lrt.anchorMin = Vector2.zero;
+            lrt.anchorMax = Vector2.one;
+            lrt.offsetMin = new Vector2(10f, 2f);
+            lrt.offsetMax = new Vector2(-10f, -2f);
+
+            textComp = labelGo.GetComponent<Text>();
+            textComp.text = labelText;
+            textComp.font = font;
+            textComp.fontSize = 18;
+            textComp.resizeTextForBestFit = true;
+            textComp.resizeTextMinSize = 11;
+            textComp.resizeTextMaxSize = 18;
+            textComp.alignment = TextAnchor.MiddleCenter;
+            textComp.color = new Color(0.95f, 0.95f, 0.98f, 1f);
+            textComp.raycastTarget = false;
+
+            return btn;
+        }
+
+        void UpdateMusicFolderButtons()
+        {
+            if (selectFolderButtonLabel != null)
+            {
+                if (folderPickerOpen)
+                {
+                    selectFolderButtonLabel.text = "Selecting folder...";
+                }
+                else if (savedMusicFolders == null || savedMusicFolders.Count == 0)
+                {
+                    selectFolderButtonLabel.text = "+ Select Music Folder";
+                }
+                else if (savedMusicFolders.Count == 1)
+                {
+                    string folderName = Path.GetFileName(savedMusicFolders[0]);
+                    if (string.IsNullOrEmpty(folderName)) folderName = savedMusicFolders[0];
+                    selectFolderButtonLabel.text = $"+ {folderName} ({localMusicCount})";
+                }
+                else
+                {
+                    selectFolderButtonLabel.text = $"+ {savedMusicFolders.Count} Folders ({localMusicCount})";
+                }
+            }
+
+            if (selectFolderButton != null) selectFolderButton.interactable = !folderPickerOpen;
+            if (rescanFoldersButton != null) rescanFoldersButton.interactable = !folderPickerOpen;
+            if (clearFoldersButton != null) clearFoldersButton.interactable = !folderPickerOpen && savedMusicFolders != null && savedMusicFolders.Count > 0;
+        }
+
+        void OnSelectMusicFolderClicked()
+        {
+            if (folderPickerOpen) return;
+            folderPickerOpen = true;
+            UpdateMusicFolderButtons();
+
+            string startDir = LocalMusicLibrary.GetDefaultBrowseDirectory(savedMusicFolders);
+            var pickerThread = new Thread(() =>
+            {
+                string[] selected = null;
+                try
+                {
+                    selected = StandaloneFileBrowser.OpenFolderPanel("Select Music Folder", startDir, false);
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogError($"[AvatarDanceHandler] Folder picker failed: {ex}");
+                }
+                finally
+                {
+                    mainThreadActions.Enqueue(() =>
+                    {
+                        folderPickerOpen = false;
+                        if (selected != null)
+                        {
+                            bool addedAny = false;
+                            for (int i = 0; i < selected.Length; i++)
+                            {
+                                string p = selected[i];
+                                if (!string.IsNullOrWhiteSpace(p) && Directory.Exists(p))
+                                {
+                                    LocalMusicLibrary.AddFolder(p);
+                                    addedAny = true;
+                                }
+                            }
+                            if (addedAny)
+                            {
+                                RescanMods();
+                            }
+                        }
+                        UpdateMusicFolderButtons();
+                    });
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "MateEngineMusicFolderPicker"
+            };
+            pickerThread.Start();
+        }
+
+        void OnRescanMusicClicked()
+        {
+            if (folderPickerOpen) return;
+            RescanMods();
+            UpdateMusicFolderButtons();
+        }
+
+        void OnClearMusicFoldersClicked()
+        {
+            if (folderPickerOpen) return;
+            if (loadedEntry != null && loadedEntry.isMusicFile) StopPlay();
+            LocalMusicLibrary.ClearFolders();
+            RescanMods();
+            UpdateMusicFolderButtons();
         }
     }
 }

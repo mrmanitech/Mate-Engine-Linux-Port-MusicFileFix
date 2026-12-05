@@ -250,9 +250,10 @@ public class LinuxSpecificSettings : MonoBehaviour
         allowHyprlandMonitorSittingDesc = CreateDescriptionLabel(allowHyprlandMonitorSittingDescText);
         cardBox.PackStart(allowHyprlandMonitorSittingDesc, false, false, 0);
         
-        overrideRedirectToggle = new CheckButton(stringTable.GetEntry("LSS_OVRR").GetLocalizedString()) {Active = SaveLoadHandler.Instance.data.overrideRedirect, UseUnderline = false};
-        var overrideRedirectDescText = stringTable.GetEntry("LSS_OVRR_TIP").GetLocalizedString();
-        forceKWinToggle.Accessible.Description = overrideRedirectDescText;
+        var ovrrLabel = stringTable.GetEntry("LSS_OVRR")?.GetLocalizedString() ?? "Enable override_redirect window attribute";
+        var overrideRedirectDescText = stringTable.GetEntry("LSS_OVRR_TIP")?.GetLocalizedString() ?? "Bypass the window manager's normal constraints so the pet can move freely like a desktop overlay. May affect focus, stacking, and compatibility with some desktop environments.";
+        overrideRedirectToggle = new CheckButton(ovrrLabel) {Active = SaveLoadHandler.Instance.data.overrideRedirect, UseUnderline = false};
+        overrideRedirectToggle.Accessible.Description = overrideRedirectDescText;
         ((Label)overrideRedirectToggle.Child).Xalign = 0.0f;
         ((Label)overrideRedirectToggle.Child).Yalign = 0.5f;
         cardBox.PackStart(overrideRedirectToggle, false, false, 0);
@@ -411,9 +412,9 @@ public class LinuxSpecificSettings : MonoBehaviour
         
         GUILayout.Space(10f);
         
-        overrideRedirect = GUILayout.Toggle(overrideRedirect, stringTable.GetEntry("LSS_OVRR").GetLocalizedString());
+        overrideRedirect = GUILayout.Toggle(overrideRedirect, stringTable.GetEntry("LSS_OVRR")?.GetLocalizedString() ?? "Enable override_redirect window attribute");
 
-        GUILayout.Label(stringTable.GetEntry("LSS_OVRR_TIP").GetLocalizedString());
+        GUILayout.Label(stringTable.GetEntry("LSS_OVRR_TIP")?.GetLocalizedString() ?? "Bypass the window manager's normal constraints so the pet can move freely like a desktop overlay. May affect focus, stacking, and compatibility with some desktop environments.");
         
         GUILayout.EndScrollView();
         

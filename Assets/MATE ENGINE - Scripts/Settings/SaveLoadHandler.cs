@@ -10,7 +10,8 @@ public class SaveLoadHandler : MonoBehaviour
 
     public SettingsData data;
     
-    public bool safeMode, noProfile;
+    public bool safeMode;
+    [NonSerialized] public bool noProfile;
 
     // Multi-Instance Variablen
     private static string fileName = "settings.json";
@@ -194,7 +195,7 @@ public class SaveLoadHandler : MonoBehaviour
         public string ollamaModel = string.Empty;
         public bool useKWinApi = false;
         public bool allowHyprlandMonitorSitting = false;
-        public bool overrideRedirect = false;
+        [NonSerialized] [JsonProperty] public bool overrideRedirect = false;
 
         //ALARM
         [Serializable]

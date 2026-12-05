@@ -1,0 +1,44 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>Assembly-CSharp</AssemblyName>
+    <OutputType>Library</OutputType>
+    <LangVersion>9.0</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+    <NoStdLib>true</NoStdLib>
+    <NoConfig>true</NoConfig>
+    <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+    <AutomaticallyUseReferenceAssemblyPackages>false</AutomaticallyUseReferenceAssemblyPackages>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <Deterministic>true</Deterministic>
+    <DebugType>portable</DebugType>
+    <DefineConstants>UNITY_6000_2_6;UNITY_6000_2;UNITY_6000;UNITY_6000_2_OR_NEWER;UNITY_6000_1_OR_NEWER;UNITY_6000_0_OR_NEWER;UNITY_2023_1_OR_NEWER;UNITY_2022_3_OR_NEWER;UNITY_2021_3_OR_NEWER;UNITY_2020_3_OR_NEWER;UNITY_2020_2_OR_NEWER;UNITY_2019_4_OR_NEWER;UNITY_2019_1_OR_NEWER;UNITY_5_4_OR_NEWER;UNITY_5_3_OR_NEWER;UNITY_STANDALONE_LINUX;UNITY_STANDALONE;UNITY_64;ENABLE_MONO;ENABLE_LEGACY_INPUT_MANAGER;UNITY_POST_PROCESSING_STACK_V2</DefineConstants>
+    <ManagedDir Condition="'$(ManagedDir)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../../Payload/MateEngineX_Data/Managed'))</ManagedDir>
+    <RefManagedDir>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/obj/ref-managed'))</RefManagedDir>
+    <FrameworkPathOverride>$(ManagedDir)</FrameworkPathOverride>
+    <NoWarn>0162;0168;0169;0219;0414;0618;0649;1701;1702</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../Assets/**/*.cs"
+             Exclude="../Assets/**/Editor/**/*.cs;../Assets/**/Tests/**/*.cs;../Assets/DiscordRPC/**/*.cs;../Assets/LLMUnity/Runtime/**/*.cs;../Assets/MATE ENGINE - Packages/UniGLTF/**/*.cs;../Assets/MATE ENGINE - Packages/VRM/**/*.cs;../Assets/MATE ENGINE - Packages/VRM10/**/*.cs;../Assets/MATE ENGINE - Shaders/com.poiyomi.toon-9.2.79/**/*.cs;../Assets/MATE ENGINE - Shaders/jp.lilxyzw.liltoon-1.8.5/**/*.cs;../Assets/UMotionEditor/**/*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Compile-time reference copies of mscorlib + UnityEngine.CoreModule with stripped consts/pseudo-attrs restored -->
+    <Reference Include="$(RefManagedDir)/mscorlib.dll">
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="$(RefManagedDir)/UnityEngine.CoreModule.dll">
+      <Private>false</Private>
+    </Reference>
+    <!-- All remaining Unity Mono Managed DLLs directly from the player build -->
+    <Reference Include="$(ManagedDir)/*.dll"
+               Exclude="$(ManagedDir)/Assembly-CSharp*.dll;$(ManagedDir)/mscorlib.dll;$(ManagedDir)/UnityEngine.CoreModule.dll">
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>
