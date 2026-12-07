@@ -1038,6 +1038,9 @@ namespace CustomDancePlayer
             localMusicPlayStartUnscaled = Time.unscaledTime;
             isPlaying = true;
             isPausedLocalMusic = false;
+            // Clear any auto-next flag left over from a synced dance. Safe here: the new track
+            // starts at 0:00, so its end-of-track check can't re-trigger TryAutoNext yet.
+            autoNextScheduled = false;
 
             currentIndex = index;
             loadedEntry = e;
@@ -1355,7 +1358,10 @@ namespace CustomDancePlayer
                 {
                     if (loadedEntry != null && loadedEntry.isMusicFile)
                     {
-                        autoNextScheduled = false;
+                        // Local music auto-next is handled by Update() -> TryAutoNext().
+                        // Don't clear autoNextScheduled here: doing it every 50 ms defeated
+                        // TryAutoNext's guard and let two AutoNextCo start for one song end.
+                        // A stale flag is cleared when a local track starts (PlayLocalMusicFlow).
                         yield return wait;
                         continue;
                     }
