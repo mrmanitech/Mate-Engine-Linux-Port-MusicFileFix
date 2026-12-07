@@ -160,7 +160,9 @@ public class DiscordPresence : MonoBehaviour
             pipe: (int)targetPipe,
             logger: SaveLoadHandler.Instance.data.verboseDiscordRPCLog ? new UnityLogger { Level = DiscordRPC.Logging.LogLevel.Trace } : null,
             autoEvents: false,
-            client: new UnityNamedPipe()
+            // LeakSafeDiscordPipe: NativeNamedPipe.so leaks one socket per failed connect,
+            // which used to exhaust the 1024-fd limit and freeze the app (see class below).
+            client: new LeakSafeDiscordPipe()
         );
 
         // Subscribe to basic events for robustness (matching DiscordManager)
@@ -329,6 +331,104 @@ public class DiscordPresence : MonoBehaviour
         catch (Exception ex)
         {
             Debug.LogError("[DiscordPresence] Error during Discord shutdown: " + ex);
+        }
+    }
+}
+
+/// <summary>
+/// Wraps UnityNamedPipe so a native connect is only attempted when a Discord IPC socket is
+/// actually listening.
+///
+/// Why: NativeNamedPipe.so's open() creates a socket and returns without closing it when
+/// connect() fails, and its close() only calls ::close() when connected. Every failed attempt
+/// leaked a socket: 20 per reconnect (pipes 0-9, tried twice each). With Discord not running,
+/// MateEngine hit the 1024 open-file limit after ~15-20 minutes, the Vulkan present could no
+/// longer get file descriptors, and the render and main threads deadlocked ("avatar freezes,
+/// music keeps playing").
+///
+/// Listening sockets are read from /proc/net/unix, which needs no socket of its own.
+/// </summary>
+public sealed class LeakSafeDiscordPipe : DiscordRPC.IO.INamedPipeClient
+{
+    const string PipeNameFormat = "discord-ipc-{0}";
+    const string ListeningFlags = "00010000"; // __SO_ACCEPTCON in the /proc/net/unix "Flags" column
+
+    readonly UnityNamedPipe inner = new UnityNamedPipe();
+    volatile bool disposed;
+
+    public DiscordRPC.Logging.ILogger Logger
+    {
+        get => inner.Logger;
+        set => inner.Logger = value;
+    }
+
+    public bool IsConnected => inner.IsConnected;
+    public int ConnectedPipe => inner.ConnectedPipe;
+
+    public bool Connect(int pipe)
+    {
+        if (disposed) throw new ObjectDisposedException(nameof(LeakSafeDiscordPipe));
+        if (pipe > 9) throw new ArgumentOutOfRangeException(nameof(pipe), "Argument cannot be greater than 9");
+
+        HashSet<string> listening = ReadListeningUnixSockets();
+        if (pipe >= 0)
+            return IsDiscordListening(pipe, listening) && inner.Connect(pipe);
+
+        for (int i = 0; i < 10; i++)
+        {
+            if (IsDiscordListening(i, listening) && inner.Connect(i))
+                return true;
+        }
+        return false;
+    }
+
+    public bool ReadFrame(out DiscordRPC.IO.PipeFrame frame) => inner.ReadFrame(out frame);
+    public bool WriteFrame(DiscordRPC.IO.PipeFrame frame) => inner.WriteFrame(frame);
+    public void Close() => inner.Close();
+
+    public void Dispose()
+    {
+        disposed = true;
+        inner.Dispose();
+    }
+
+    // Same path UnityNamedPipe.GetPipeName builds (its "sandbox" retry reuses this path too).
+    static string GetPipePath(int pipe)
+    {
+        string temp = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR")
+                      ?? Environment.GetEnvironmentVariable("TMPDIR")
+                      ?? Environment.GetEnvironmentVariable("TMP")
+                      ?? Environment.GetEnvironmentVariable("TEMP")
+                      ?? "/tmp";
+        return System.IO.Path.Combine(temp, string.Format(PipeNameFormat, pipe));
+    }
+
+    static bool IsDiscordListening(int pipe, HashSet<string> listening)
+    {
+        string path = GetPipePath(pipe);
+        // If /proc/net/unix couldn't be read, fall back to "the socket file exists".
+        return listening != null ? listening.Contains(path) : System.IO.File.Exists(path);
+    }
+
+    static HashSet<string> ReadListeningUnixSockets()
+    {
+        try
+        {
+            var result = new HashSet<string>(StringComparer.Ordinal);
+            // ReadAllText: Unity's stripped mscorlib has no File.ReadLines.
+            string[] lines = System.IO.File.ReadAllText("/proc/net/unix").Split('\n');
+            foreach (string line in lines)
+            {
+                // Columns: Num RefCount Protocol Flags Type St Inode Path
+                string[] f = line.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                if (f.Length >= 8 && f[3] == ListeningFlags)
+                    result.Add(string.Join(" ", f, 7, f.Length - 7));
+            }
+            return result;
+        }
+        catch
+        {
+            return null;
         }
     }
 }
