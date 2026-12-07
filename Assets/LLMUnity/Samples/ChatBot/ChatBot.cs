@@ -81,6 +81,11 @@ namespace LLMUnitySamples
         {
             avatarAnimator = GetComponent<Animator>();
 
+            // Keep the chat inside its scroll box and readable (see ChatReadability in Bubble.cs).
+            // Scrolling replaces trimming: the old offscreen trim deleted bubbles somewhat at random.
+            scrollRect = ChatReadability.SetupChatView(chatContainer, scrollRect, inputContainer, textPadding);
+            enableOffscreenTrim = false;
+
             if (font == null) font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
             if (cornerRadius <= 16) sprite = roundedSprite16;
             else if (cornerRadius <= 32) sprite = roundedSprite32;
@@ -184,22 +189,12 @@ namespace LLMUnitySamples
             chatBubbles.Add(bubble);
             bubble.OnResize(MarkLayoutDirty);
 
-            var image = bubble.GetRectTransform().GetComponentInChildren<Image>(true);
-            if (image != null)
-            {
-                image.material = isPlayerMessage ? playerMaterial : aiMaterial;
-            }
-            var text = bubble.GetRectTransform().GetComponentInChildren<Text>(true);
-            if (text != null)
-            {
-                Material m = isPlayerMessage ? playerTextMaterial : aiTextMaterial;
-                if (m != null)
-                {
-                    text.material = m;
-                }
-            }
+            // Not the scene's player/ai(Text)Material: their fade shader can't be clipped to the
+            // scroll box and fades the wrong screen areas on Vulkan.
+            ChatReadability.StyleBubble(bubble, isPlayerMessage);
 
-            if (autoScrollOnNewMessage && (!respectUserScroll || IsAtBottom()))
+            // Sending a message always jumps back to the newest message, even if scrolled up.
+            if (autoScrollOnNewMessage && (isPlayerMessage || !respectUserScroll || IsAtBottom()))
             {
                 StartCoroutine(ScrollToBottomNextFrame());
             }
