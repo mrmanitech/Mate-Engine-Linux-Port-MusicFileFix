@@ -249,7 +249,7 @@ namespace LLMUnitySamples
             try
             {
                 WindowManager wm = WindowManager.Instance;
-                if (wm == null) return false;
+                if (wm == null || wm.UnityWindow == System.IntPtr.Zero) return false; // window not found (yet)
                 if (refreshMonitors)
                 {
                     // GetAllMonitors copies a Dictionary, so it isn't called on every query.
