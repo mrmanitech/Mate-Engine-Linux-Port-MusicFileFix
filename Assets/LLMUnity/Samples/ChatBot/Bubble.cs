@@ -116,7 +116,8 @@ namespace LLMUnitySamples
     {
         const float Unbounded = 100000f;
         const float ScreenMargin = 8f; // root-canvas units
-        const float DesktopQueryInterval = 0.1f; // seconds between window/monitor position queries
+        const float WindowQueryInterval = 0.1f; // seconds between window position queries
+        const float MonitorQueryInterval = 2f;  // seconds between monitor list refreshes
 
         public RectTransform viewport;
         public RectTransform content;
@@ -124,24 +125,28 @@ namespace LLMUnitySamples
         public float padding;
 
         readonly List<MaskableGraphic> graphics = new List<MaskableGraphic>();
-        readonly HashSet<int> clipped = new HashSet<int>();
         readonly List<RectInt> monitors = new List<RectInt>();
         Canvas canvas;
-        Rect lastClip;
         RectInt windowRect;
-        bool haveDesktop;
-        float nextDesktopQuery;
+        bool haveWindow;
+        float nextWindowQuery, nextMonitorQuery;
 
+        // Same ClipperRegistry lifecycle as RectMask2D: Disable (not Unregister) while the registry
+        // may be iterating, Unregister on destroy.
         void OnEnable()
         {
-            clipped.Clear();
+            nextWindowQuery = nextMonitorQuery = 0f; // the window may have moved while the chat was closed
             ClipperRegistry.Register(this);
         }
 
         void OnDisable()
         {
+            ClipperRegistry.Disable(this);
+        }
+
+        void OnDestroy()
+        {
             ClipperRegistry.Unregister(this);
-            clipped.Clear();
         }
 
         public void PerformClipping()
@@ -181,20 +186,13 @@ namespace LLMUnitySamples
 
             Rect clip = new Rect(-Unbounded, box.yMin, 2f * Unbounded, box.height);
 
-            // The chat panel follows the avatar's head, so the rect moves often; only re-send it
-            // to a graphic when it changed or the graphic is new.
-            if (clip != lastClip)
-            {
-                lastClip = clip;
-                clipped.Clear();
-            }
-
+            // Set every frame: Unity skips an unchanged clip rect natively, and nothing can stay
+            // unclipped if something else resets a graphic's clipping.
             content.GetComponentsInChildren(false, graphics);
             for (int i = 0; i < graphics.Count; i++)
             {
-                MaskableGraphic graphic = graphics[i];
-                if (clipped.Add(graphic.GetInstanceID())) graphic.SetClipRect(clip, true);
-                graphic.Cull(clip, true);
+                graphics[i].SetClipRect(clip, true);
+                graphics[i].Cull(clip, true);
             }
         }
 
@@ -203,12 +201,17 @@ namespace LLMUnitySamples
         // canvas if the window or monitor positions aren't available.
         Rect VisibleArea(Rect canvasRect, Rect chat)
         {
-            if (Time.unscaledTime >= nextDesktopQuery)
+            float now = Time.unscaledTime;
+            if (now >= nextWindowQuery)
             {
-                nextDesktopQuery = Time.unscaledTime + DesktopQueryInterval;
-                haveDesktop = RefreshDesktopGeometry();
+                nextWindowQuery = now + WindowQueryInterval;
+                bool refreshMonitors = now >= nextMonitorQuery || monitors.Count == 0;
+                if (refreshMonitors) nextMonitorQuery = now + MonitorQueryInterval;
+                // A failed query keeps the last good values instead of snapping the chat around.
+                if (QueryDesktop(refreshMonitors)) haveWindow = true;
             }
-            if (!haveDesktop || canvasRect.width <= 0f || canvasRect.height <= 0f) return canvasRect;
+            if (!haveWindow || monitors.Count == 0 || canvasRect.width <= 0f || canvasRect.height <= 0f)
+                return canvasRect;
 
             // Desktop pixels (origin top-left, y down) per canvas unit (y up).
             float sx = windowRect.width / canvasRect.width;
@@ -237,19 +240,27 @@ namespace LLMUnitySamples
             return best;
         }
 
-        bool RefreshDesktopGeometry()
+        // Updates windowRect (and the monitor list if asked) from WindowManager. Returns false, and
+        // leaves windowRect as it was, if the window position isn't available.
+        bool QueryDesktop(bool refreshMonitors)
         {
             // This runs inside Unity's UI clipping pass: an exception here would also skip the
             // other clippers this frame, so never let one out.
             try
             {
                 WindowManager wm = WindowManager.Instance;
-                if (wm == null || !wm.GetWindowRect(out windowRect) || windowRect.width <= 0 || windowRect.height <= 0)
-                    return false;
-                monitors.Clear();
-                foreach (RectInt m in wm.GetAllMonitors().Values)
-                    if (m.width > 0 && m.height > 0) monitors.Add(m);
-                return monitors.Count > 0;
+                if (wm == null) return false;
+                if (refreshMonitors)
+                {
+                    // GetAllMonitors copies a Dictionary, so it isn't called on every query.
+                    Dictionary<System.IntPtr, RectInt> all = wm.GetAllMonitors();
+                    monitors.Clear();
+                    foreach (RectInt m in all.Values)
+                        if (m.width > 0 && m.height > 0) monitors.Add(m);
+                }
+                if (!wm.GetWindowRect(out RectInt rect) || rect.width <= 0 || rect.height <= 0) return false;
+                windowRect = rect;
+                return true;
             }
             catch (System.Exception)
             {
